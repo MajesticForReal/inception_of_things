@@ -70,13 +70,55 @@ until kubectl get nodes --no-headers 2>/dev/null |
     attempt=$((attempt + 1))
 done
 
-echo "---------- Attente de Traefik"
+echo "---------- Vérification de l'API Kubernetes"
 
-kubectl wait \
+attempt=0
+max_attempts=60
+
+until kubectl get --raw='/readyz' 2>/dev/null | grep -q "^ok$"; do
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "ERREUR : l'API Kubernetes n'est pas prête"
+        journalctl -u k3s.service -n 50 --no-pager
+        exit 1
+    fi
+
+    echo "API Kubernetes pas encore prête ($attempt/$max_attempts)"
+
+    sleep 2
+    attempt=$((attempt + 1))
+done
+
+echo "API Kubernetes prête."
+
+echo "---------- Attente de la création de Traefik"
+
+attempt=0
+max_attempts=90
+
+until kubectl get deployment traefik \
     --namespace kube-system \
-    --for=condition=Available \
-    deployment/traefik \
+    >/dev/null 2>&1; do
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "ERREUR : le Deployment Traefik n'a pas été créé"
+        kubectl get pods --namespace kube-system
+        kubectl get events --namespace kube-system \
+            --sort-by=.metadata.creationTimestamp
+        exit 1
+    fi
+
+    echo "Traefik pas encore créé ($attempt/$max_attempts)"
+    sleep 2
+    attempt=$((attempt + 1))
+done
+
+echo "---------- Attente de la disponibilité de Traefik"
+
+kubectl rollout status deployment/traefik \
+    --namespace kube-system \
     --timeout=180s
+
 
 echo "---------- Vérification des fichiers Kubernetes"
 
@@ -94,11 +136,45 @@ echo "---------- Déploiement des applications"
 
 kubectl apply -k "$APPS_DIR"
 
-echo "---------- Attente des Deployments"
+echo "---------- Attente des applications"
 
-kubectl rollout status deployment/app1-deployment --timeout=180s
-kubectl rollout status deployment/app2-deployment --timeout=180s
-kubectl rollout status deployment/app3-deployment --timeout=180s
+attempt=0
+max_attempts=90
+
+while true; do
+    app1_ready=$(kubectl get deployment app1-deployment \
+        -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+
+    app2_ready=$(kubectl get deployment app2-deployment \
+        -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+
+    app3_ready=$(kubectl get deployment app3-deployment \
+        -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+
+    app1_ready=${app1_ready:-0}
+    app2_ready=${app2_ready:-0}
+    app3_ready=${app3_ready:-0}
+
+    if [ "$app1_ready" = "1" ] &&
+       [ "$app2_ready" = "3" ] &&
+       [ "$app3_ready" = "1" ]; then
+        break
+    fi
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "ERREUR : les applications ne deviennent pas disponibles"
+        kubectl get deployments
+        kubectl get pods -o wide
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -30
+        exit 1
+    fi
+
+    echo "Applications en cours de démarrage : app1=$app1_ready/1, app2=$app2_ready/3, app3=$app3_ready/1"
+
+    sleep 2
+    attempt=$((attempt + 1))
+done
+
 
 echo "---------- Vérification finale"
 

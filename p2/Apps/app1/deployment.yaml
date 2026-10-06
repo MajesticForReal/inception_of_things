@@ -19,11 +19,26 @@ spec:
     spec:
       containers:
         - name: app1
-          image: paulbouwer/hello-kubernetes:1.10
+          image: nginx:alpine
 
-          env:
-            - name: MESSAGE
-              value: "Hello from app1"
+          command:
+            - /bin/sh
+            - -c
+
+          args:
+            - |
+              echo '<!DOCTYPE html>
+              <html>
+                <head>
+                  <meta charset="UTF-8">
+                  <title>App 1</title>
+                </head>
+                <body>
+                  <h1>Hello from app1</h1>
+                </body>
+              </html>' > /usr/share/nginx/html/index.html
+
+              nginx -g 'daemon off;'
 
           ports:
-            - containerPort: 8080
+            - containerPort: 80

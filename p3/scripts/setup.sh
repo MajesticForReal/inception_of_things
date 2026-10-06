@@ -2,137 +2,232 @@
 
 set -e
 
-CLUSTER_NAME="iot-cluster"
+CLUSTER_NAME="p3"
 ARGOCD_NAMESPACE="argocd"
 DEV_NAMESPACE="dev"
 
-echo "---------- Vérification de Docker"
 
-if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker n'est pas installé"
-    echo "---------- Installation de Docker"
-
-    sudo apt-get update
-    sudo apt-get install -y docker.io
-
-    sudo systemctl enable docker
-    sudo systemctl start docker
-else
-    echo "Docker est déjà installé"
-fi
+echo "======================================"
+echo "===          SETUP P3               ==="
+echo "======================================"
 
 
-echo "---------- Vérification de kubectl"
+# =========================
+# CLUSTER K3D
+# =========================
 
-if ! command -v kubectl >/dev/null 2>&1; then
-    echo "---------- Installation de kubectl"
-
-    curl -LO "https://dl.k8s.io/release/$(curl -L -s \
-        https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-
-    chmod +x kubectl
-
-    sudo mv kubectl /usr/local/bin/kubectl
-else
-    echo "kubectl est déjà installé"
-fi
-
-
-echo "---------- Vérification de K3d"
-
-if ! command -v k3d >/dev/null 2>&1; then
-    echo "---------- Installation de K3d"
-
-    curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
-else
-    echo "K3d est déjà installé"
-fi
-
-
-echo "---------- Création du cluster K3d"
+echo
+echo "---------- Cluster K3d"
 
 if ! k3d cluster list | grep -q "$CLUSTER_NAME"; then
 
     k3d cluster create "$CLUSTER_NAME" \
-        --port "8888:30080@loadbalancer"
+        --port "8888:80@loadbalancer"
 
 else
-    echo "Le cluster $CLUSTER_NAME existe déjà"
+    echo "Cluster $CLUSTER_NAME déjà présent."
 fi
 
 
-echo "---------- Attente de Kubernetes"
+# =========================
+# KUBERNETES
+# =========================
+
+echo
+echo "---------- Attente Kubernetes"
 
 attempt=0
 max_attempts=60
 
-until kubectl get nodes >/dev/null 2>&1; do
+until kubectl get nodes >/dev/null 2>&1
+do
 
     if [ "$attempt" -ge "$max_attempts" ]; then
-        echo "ERREUR : Kubernetes ne répond pas"
+        echo "ERREUR : Kubernetes ne répond pas."
         exit 1
     fi
 
-    echo "Kubernetes pas encore prêt ($attempt/$max_attempts)"
-
     sleep 2
-
     attempt=$((attempt + 1))
 done
 
+kubectl get nodes
 
-echo "---------- Création du namespace Argo CD"
+
+# =========================
+# NAMESPACES
+# =========================
+
+echo
+echo "---------- Namespaces"
 
 kubectl create namespace "$ARGOCD_NAMESPACE" \
     --dry-run=client \
-    -o yaml | kubectl apply -f -
-
-
-echo "---------- Création du namespace dev"
+    -o yaml |
+    kubectl apply -f -
 
 kubectl create namespace "$DEV_NAMESPACE" \
     --dry-run=client \
-    -o yaml | kubectl apply -f -
+    -o yaml |
+    kubectl apply -f -
 
 
-echo "---------- Installation de Argo CD"
+# =========================
+# ARGO CD
+# =========================
+
+echo
+echo "---------- Installation Argo CD"
 
 kubectl apply \
     --server-side \
     --force-conflicts \
-    -n "$ARGOCD_NAMESPACE" \
+    --namespace "$ARGOCD_NAMESPACE" \
     -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 
-
-echo "---------- Attente de Argo CD"
+echo
+echo "---------- Attente Argo CD"
 
 kubectl wait \
     --for=condition=Ready \
-    pods \
+    pod \
     --all \
-    -n "$ARGOCD_NAMESPACE" \
+    --namespace "$ARGOCD_NAMESPACE" \
     --timeout=300s
 
 
-echo "---------- Déploiement de l'application Argo CD"
+# =========================
+# APPLICATION
+# =========================
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+echo
+echo "---------- Application Argo CD"
 
 kubectl apply \
-    -f "$SCRIPT_DIR/../confs/argocd-app.yaml"
+    -f ./confs/argocd-app.yaml
 
 
-echo "---------- Vérification finale"
+echo
+echo "---------- Attente application Argo CD"
 
+attempt=0
+max_attempts=60
+
+until kubectl get application playground \
+    --namespace "$ARGOCD_NAMESPACE" \
+    >/dev/null 2>&1
+do
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "ERREUR : application Argo CD introuvable."
+        exit 1
+    fi
+
+    sleep 2
+    attempt=$((attempt + 1))
+done
+
+
+# =========================
+# ATTENTE DEV
+# =========================
+
+echo
+echo "---------- Attente application playground"
+
+attempt=0
+max_attempts=120
+
+until kubectl get pods \
+    --namespace "$DEV_NAMESPACE" \
+    --no-headers \
+    2>/dev/null |
+    grep -q "Running"
+do
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "ERREUR : application playground non disponible."
+        exit 1
+    fi
+
+    sleep 2
+    attempt=$((attempt + 1))
+done
+
+
+# =========================
+# ÉTAT FINAL
+# =========================
+
+echo
+echo "======================================"
+echo "===            ÉTAT FINAL           ==="
+echo "======================================"
+
+echo
+echo "Namespaces :"
 kubectl get namespaces
 
-echo "---------- Pods Argo CD"
-kubectl get pods -n "$ARGOCD_NAMESPACE"
+echo
+echo "Pods Argo CD :"
+kubectl get pods \
+    --namespace "$ARGOCD_NAMESPACE"
 
-echo "---------- Applications Argo CD"
-kubectl get applications -n "$ARGOCD_NAMESPACE"
+echo
+echo "Application Argo CD :"
+kubectl get applications \
+    --namespace "$ARGOCD_NAMESPACE"
 
-echo "---------- Pods dev"
-kubectl get pods -n "$DEV_NAMESPACE"
+echo
+echo "Ressources dev :"
+kubectl get all \
+    --namespace "$DEV_NAMESPACE"
 
-echo "---------- P3 installée avec succès"
+echo
+echo "Ingress dev :"
+kubectl get ingress \
+    --namespace "$DEV_NAMESPACE"
+
+
+# =========================
+# PASSWORD ARGO CD
+# =========================
+
+echo
+echo "Mot de passe admin Argo CD :"
+
+kubectl \
+    --namespace "$ARGOCD_NAMESPACE" \
+    get secret argocd-initial-admin-secret \
+    -o jsonpath="{.data.password}" |
+    base64 -d
+
+echo
+echo
+
+
+# =========================
+# UI ARGO CD
+# =========================
+
+if ! pgrep -f \
+    "kubectl.*port-forward.*argocd-server" \
+    >/dev/null 2>&1
+then
+
+    nohup kubectl port-forward \
+        --address 0.0.0.0 \
+        svc/argocd-server \
+        --namespace "$ARGOCD_NAMESPACE" \
+        8080:443 \
+        >/tmp/argocd-port-forward.log \
+        2>&1 \
+        </dev/null &
+fi
+
+
+echo
+echo "======================================"
+echo "Argo CD UI : https://localhost:8080"
+echo "Application: http://localhost:8888"
+echo "======================================"
